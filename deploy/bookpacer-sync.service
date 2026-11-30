@@ -1,0 +1,17 @@
+# Sync BookPacer with Hardcover. Does not send Discord.
+# Install: see the Raspberry Pi section of the README.
+# User, Group, and the Python path must match bookpacer.service.
+# Check them with: systemctl show bookpacer.service -p User -p Group -p ExecStart
+
+[Unit]
+Description=Sync BookPacer progress from Hardcover
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bookpacer
+Group=bookpacer
+WorkingDirectory=/srv/bookpacer
+EnvironmentFile=/srv/bookpacer/env
+ExecStart=/srv/bookpacer/.venv/bin/python -m bookpacer.hardcover_sync

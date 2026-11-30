@@ -14,7 +14,10 @@ webhook reminder.
 - 🎯 Automatic pacing: pages per night (rounded up) to finish exactly on the
   due date, with overdue and finished states.
 - 🔔 **Discord reminders**: one webhook message per day with tonight's page
-  goal for every book.
+  goal for every book. Books with no due date still show current progress.
+- 🔄 **Hardcover sync**: Currently Reading and Paused books, including page
+  progress, are pulled from Hardcover before the reminder. Due dates stay in
+  BookPacer.
 - 💾 Everything is stored locally in a single JSON file — no database needed.
 
 ## Setup
@@ -100,6 +103,11 @@ There are two ways to trigger it, depending on where BookPacer runs.
 python -m bookpacer.remind
 ```
 
+`python -m bookpacer.remind` syncs from Hardcover first when
+`HARDCOVER_API_TOKEN` is set, then sends the webhook. If Hardcover is
+unreachable or the token is missing, it logs the skip and sends the reminder
+from the JSON file already on disk. Nothing is wiped.
+
 The webhook URL comes from the saved settings, or from the
 `DISCORD_WEBHOOK_URL` environment variable (handy for CI-based scheduling).
 
@@ -113,8 +121,9 @@ The webhook URL comes from the saved settings, or from the
 
 PythonAnywhere's free tier only gives you one *free* scheduled task, and
 paid plans are needed for more — but you don't need one at all. The app
-already exposes `POST /remind`, which sends tonight's reminder using
-whatever data is currently live on the server. Have GitHub Actions call
+already exposes `POST /remind`, which syncs from Hardcover when the server
+has `HARDCOVER_API_TOKEN` and then sends tonight's reminder from the data
+on that server. Have GitHub Actions call
 that endpoint on a schedule instead of running `bookpacer.remind` itself,
 so there's no need to duplicate or sync your books data into a secret:
 
@@ -159,11 +168,133 @@ with a skip message instead of failing with an invalid `curl` URL.
 
 ## Configuration
 
-| Environment variable  | Purpose                                             |
-| --------------------- | --------------------------------------------------- |
-| `BOOKPACER_DATA`      | Path to the JSON data file (default `data/bookpacer.json`) |
-| `BOOKPACER_PASSWORD`  | If set, requires HTTP Basic Auth (any username) on every request |
-| `DISCORD_WEBHOOK_URL` | Webhook URL override for `python -m bookpacer.remind`      |
+| Environment variable    | Purpose                                                        |
+| ----------------------- | -------------------------------------------------------------- |
+| `BOOKPACER_DATA`        | Path to the JSON data file (default `data/bookpacer.json`)     |
+| `BOOKPACER_PASSWORD`    | If set, requires HTTP Basic Auth (any username) on every request |
+| `DISCORD_WEBHOOK_URL`   | Webhook URL override for `python -m bookpacer.remind`          |
+| `HARDCOVER_API_TOKEN`   | Read-only Hardcover token. If unset, sync is skipped           |
+
+## Hardcover sync
+
+Reading status and page progress come from the signed-in Hardcover account.
+BookPacer posts a read-only GraphQL query to `https://api.hardcover.app/v1/graphql`
+with `authorization: Bearer <token>`.
+
+- **Currently Reading** (`user_books.status_id` 2) becomes the active list.
+- **Paused** (`status_id` 4) becomes **To Be Continued**.
+- Current page is `user_book_reads.progress_pages` on the unfinished read.
+- Page totals use that read's `edition.pages` when it is set, then the library
+  entry's edition, then `books.pages`, so the count matches the edition being read.
+- Books are matched on Hardcover `user_books.id`, then `books.id`. A book that
+  was typed in by hand is linked once by title, then remembered by those ids.
+- A book with no due date still syncs. The reminder shows pages left and does
+  not call it overdue.
+- If the token is missing, or Hardcover returns an error, the JSON file is not
+  written.
+
+Create a Hardcover API key from the account settings page (see the
+[getting started guide](https://docs.hardcover.app/api/getting-started/)).
+The sync reads `me`, `user_books`, and nested book, edition, and author
+fields, so the key needs **`read:me`**, **`read:library`**, and
+**`read:catalog`**. It does not write to Hardcover.
+
+```bash
+python -m bookpacer.hardcover_sync
+```
+
+`python -m bookpacer.remind` runs that sync and then sends Discord.
+`POST /remind` does the same thing when the web process has the token.
+
+### Due dates
+
+Hardcover has no library due date. BookPacer keeps whatever due date is
+already on the book, including across later syncs. Set one from outside with
+the CLI or with `POST /api/due` (covered by `BOOKPACER_PASSWORD` when that is
+set). Ids are the stable handle; a title works for a book already in the file.
+An id that is not in the file yet is stored and applied on the next sync.
+Pass an empty due date, or `--clear`, to remove it. The book stays.
+
+```bash
+python -m bookpacer.due --user-book-id 12345 --due-date 2026-12-15
+python -m bookpacer.due --book-id 67890 --due-date 2026-12-15
+python -m bookpacer.due --title "The Midnight Library" --due-date 2026-12-15
+python -m bookpacer.due --user-book-id 12345 --clear
+```
+
+`user-book-id` is Hardcover `user_books.id`. `book-id` is Hardcover `books.id`.
+
+```bash
+curl -u bookpacer:yourpassword -X POST https://your-app-url/api/due \
+  --data-urlencode "user_book_id=12345" \
+  --data-urlencode "due_date=2026-12-15"
+```
+
+## Raspberry Pi
+
+BookPacer on the Pi is the gunicorn service `bookpacer.service`, with its
+environment in `/srv/bookpacer/env` (`BOOKPACER_DATA` and the rest). The
+reminder timer fires at 9:00 PM America/Chicago. Deploy is pull, env, units.
+Do this on the Pi; nothing here restarts that machine for you.
+
+1. See the account and interpreter the app already uses:
+
+```bash
+sudo systemctl show bookpacer.service -p User -p Group -p ExecStart -p WorkingDirectory
+```
+
+2. If `User` is not `bookpacer`, or the app is not run from
+   `/srv/bookpacer/.venv/bin/`, edit `User=`, `Group=`, `WorkingDirectory=`,
+   and `ExecStart=` in `deploy/bookpacer-sync.service` and
+   `deploy/bookpacer-remind.service` before copying them. Point `ExecStart`
+   at that environment's Python (`.../bin/python`, not gunicorn).
+
+3. Put the new code on the Pi (from the BookPacer checkout):
+
+```bash
+cd /srv/bookpacer
+sudo -u bookpacer git pull
+```
+
+Use the same user `bookpacer.service` runs as if it is not `bookpacer`.
+
+4. Append the token to the env file. Do not remove the lines already there.
+
+```bash
+sudo tee -a /srv/bookpacer/env >/dev/null <<'EOF'
+HARDCOVER_API_TOKEN=your-read-only-token
+EOF
+```
+
+Leave the env file's owner and mode as they are. `tee` only appends the new line.
+
+5. Install the units and reload systemd:
+
+```bash
+sudo cp deploy/bookpacer-sync.service /etc/systemd/system/bookpacer-sync.service
+sudo cp deploy/bookpacer-remind.service /etc/systemd/system/bookpacer-remind.service
+sudo cp deploy/bookpacer-remind.timer /etc/systemd/system/bookpacer-remind.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now bookpacer-remind.timer
+sudo systemctl restart bookpacer.service
+```
+
+`bookpacer-remind.timer` starts `bookpacer-remind.service` at
+`*-*-* 21:00:00 America/Chicago`. That command syncs, then sends the webhook.
+`bookpacer-sync.service` is the same sync without Discord, for a manual run.
+Restarting `bookpacer.service` is what makes `POST /remind` see the new token.
+
+6. Sync once and read the log:
+
+```bash
+sudo systemctl start bookpacer-sync.service
+systemctl status bookpacer-sync.service
+journalctl -u bookpacer-sync.service -n 50 --no-pager
+```
+
+A skip line means the token is missing or Hardcover could not be reached.
+The JSON file is unchanged in that case. A summary line means progress was
+updated and existing due dates were kept.
 
 ## Development
 

@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from bookpacer import hardcover_sync
 from bookpacer.app import create_app
 
 
@@ -280,6 +281,108 @@ class FlaskAppTests(unittest.TestCase):
             response = self.client.post("/remind", follow_redirects=True)
         self.assertIn(b"Discord reminder sent", response.data)
         mocked.assert_called_once()
+
+    def test_index_shows_progress_without_due_date(self):
+        with open(self.data_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "books": [
+                        {
+                            "title": "The Familiar",
+                            "author": "Leigh Bardugo",
+                            "total_pages": 294,
+                            "current_page": 184,
+                            "due_date": None,
+                        }
+                    ],
+                    "to_be_continued": [],
+                    "settings": {},
+                },
+                fh,
+            )
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"The Familiar", response.data)
+        self.assertIn(b"184 / 294", response.data)
+        self.assertIn(b"No due date", response.data)
+        self.assertIn(b"No nightly goal yet", response.data)
+        self.assertNotIn(b"overdue by", response.data)
+
+    def test_api_set_due_date_by_title(self):
+        self.add_book()
+        response = self.client.post(
+            "/api/due",
+            data={"title": "dune", "due_date": "2026-12-15"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"due 2026-12-15", response.data)
+        self.assertEqual(self.load()["books"][0]["due_date"], "2026-12-15")
+
+    def test_api_set_due_date_by_hardcover_id_before_sync(self):
+        response = self.client.post(
+            "/api/due",
+            data={"user_book_id": "99", "due_date": "2026-12-20"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"next sync", response.data)
+        self.assertEqual(self.load()["due_dates"]["user_book:99"], "2026-12-20")
+        self.assertEqual(self.load()["books"], [])
+
+    def test_api_set_due_date_rejects_bad_date(self):
+        self.add_book()
+        response = self.client.post(
+            "/api/due", data={"title": "Dune", "due_date": "next friday"}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.load()["books"][0]["due_date"], "2026-09-20")
+
+    def test_api_set_due_date_unknown_title(self):
+        response = self.client.post(
+            "/api/due", data={"title": "Nope", "due_date": "2026-12-15"}
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_remind_now_syncs_before_sending(self):
+        self.add_book(current_page="51", total_pages="273")
+        self.client.post(
+            "/settings",
+            data={"webhook_url": "https://discord.com/api/webhooks/x/y"},
+        )
+
+        def fake_sync(data):
+            data["books"][0]["current_page"] = 184
+            data["books"][0]["total_pages"] = 294
+            return "Hardcover sync: 1 currently reading, 0 paused, 0 removed."
+
+        with mock.patch(
+            "bookpacer.app.hardcover_sync.sync_hardcover_into", side_effect=fake_sync
+        ):
+            with mock.patch(
+                "bookpacer.pacing.send_discord_reminder", return_value=True
+            ) as mocked:
+                response = self.client.post("/remind", follow_redirects=True)
+        self.assertIn(b"Discord reminder sent", response.data)
+        self.assertEqual(self.load()["books"][0]["current_page"], 184)
+        sent_books = mocked.call_args[0][1]
+        self.assertEqual(sent_books[0]["current_page"], 184)
+
+    def test_remind_now_keeps_data_when_sync_fails(self):
+        self.add_book(current_page="51", total_pages="273")
+        self.client.post(
+            "/settings",
+            data={"webhook_url": "https://discord.com/api/webhooks/x/y"},
+        )
+        with mock.patch(
+            "bookpacer.app.hardcover_sync.sync_hardcover_into",
+            side_effect=hardcover_sync.HardcoverSyncError("Hardcover API unreachable: down"),
+        ):
+            with mock.patch(
+                "bookpacer.pacing.send_discord_reminder", return_value=True
+            ):
+                response = self.client.post("/remind", follow_redirects=True)
+        self.assertIn(b"Hardcover sync skipped", response.data)
+        self.assertIn(b"Discord reminder sent", response.data)
+        self.assertEqual(self.load()["books"][0]["current_page"], 51)
 
 
 if __name__ == "__main__":

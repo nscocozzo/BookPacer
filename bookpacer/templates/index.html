@@ -130,18 +130,24 @@
               <progress value="{{ book.current_page }}" max="{{ book.total_pages or 1 }}"></progress>
             </td>
             <td>
-              {{ book.due_date }}<br>
-              <span class="muted">
-                {% if book.status.is_overdue %}
-                  overdue by {{ -book.status.days_left }} day(s)
-                {% else %}
-                  {{ book.status.days_left }} day(s) left
-                {% endif %}
-              </span>
+              {% if book.due_date %}
+                {{ book.due_date }}<br>
+                <span class="muted">
+                  {% if book.status.is_overdue %}
+                    overdue by {{ -book.status.days_left }} day(s)
+                  {% else %}
+                    {{ book.status.days_left }} day(s) left
+                  {% endif %}
+                </span>
+              {% else %}
+                <span class="muted">No due date</span>
+              {% endif %}
             </td>
             <td>
               {% if book.status.is_finished %}
                 <span class="pace done">Finished 🎉</span>
+              {% elif not book.status.has_due_date %}
+                <span class="muted">No nightly goal yet</span>
               {% elif book.status.is_overdue %}
                 <span class="pace overdue">{{ book.status.pages_left }} pages left!</span>
               {% else %}

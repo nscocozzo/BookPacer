@@ -1,0 +1,17 @@
+# Sync from Hardcover, then send the Discord reminder.
+# python -m bookpacer.remind syncs first. If Hardcover is down, it still
+# sends from the JSON file already on disk.
+# User, Group, and the Python path must match bookpacer.service.
+
+[Unit]
+Description=BookPacer Discord reading reminder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bookpacer
+Group=bookpacer
+WorkingDirectory=/srv/bookpacer
+EnvironmentFile=/srv/bookpacer/env
+ExecStart=/srv/bookpacer/.venv/bin/python -m bookpacer.remind
