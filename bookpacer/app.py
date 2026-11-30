@@ -8,7 +8,7 @@ from datetime import date
 
 from flask import Flask, Response, flash, redirect, render_template, request, url_for
 
-from . import pacing
+from . import hardcover_sync, pacing
 
 
 def create_app(data_path: str | None = None) -> Flask:
@@ -45,17 +45,7 @@ def create_app(data_path: str | None = None) -> Flask:
         today = date.today()
         books = []
         for book in data["books"]:
-            books.append(
-                {
-                    **book,
-                    "status": pacing.reading_status(
-                        book["current_page"],
-                        book["total_pages"],
-                        pacing.parse_date(book["due_date"]),
-                        today,
-                    ),
-                }
-            )
+            books.append({**book, "status": pacing.status_for_book(book, today)})
         return render_template(
             "index.html",
             books=books,
@@ -114,12 +104,7 @@ def create_app(data_path: str | None = None) -> Flask:
             flash("Book not found.", "error")
             return redirect(url_for("index"))
         book = data["books"][book_id]
-        status = pacing.reading_status(
-            book["current_page"],
-            book["total_pages"],
-            pacing.parse_date(book["due_date"]),
-            date.today(),
-        )
+        status = pacing.status_for_book(book)
         if status["is_finished"]:
             flash("Finished books cannot be paused.", "error")
             return redirect(url_for("index"))
@@ -239,22 +224,53 @@ def create_app(data_path: str | None = None) -> Flask:
             )
         book["current_page"] = max(0, min(page, book["total_pages"] or page))
         save(data)
-        status = pacing.reading_status(
-            book["current_page"],
-            book["total_pages"],
-            pacing.parse_date(book["due_date"]),
-            date.today(),
-        )
+        status = pacing.status_for_book(book)
         if status["is_finished"]:
             message = f"{book['title']}: finished!\n"
         elif status["is_overdue"]:
             message = f"{book['title']}: overdue, {status['pages_left']} pages left.\n"
+        elif not status["has_due_date"]:
+            message = (
+                f"{book['title']}: {book['current_page']}/{book['total_pages']} pages. "
+                "No due date set.\n"
+            )
         else:
             message = (
                 f"{book['title']}: {book['current_page']}/{book['total_pages']} pages. "
                 f"Read {status['pages_per_day']} pages/night to stay on pace.\n"
             )
         return Response(message, 200, mimetype="text/plain")
+
+    @app.route("/api/due", methods=["POST"])
+    def api_set_due():
+        """Set or clear a due date from outside the browser.
+
+        Hardcover has no due dates. Pass ``user_book_id`` (user_books.id)
+        and/or ``book_id`` (books.id), or a ``title`` already in the file.
+        ``due_date`` is YYYY-MM-DD; an empty value clears it. An unknown
+        Hardcover id is remembered and applied on the next sync.
+        """
+        if "due_date" not in request.form:
+            return Response(
+                "due_date is required (YYYY-MM-DD, or empty to clear)\n",
+                400,
+                mimetype="text/plain",
+            )
+        data = load()
+        try:
+            message = hardcover_sync.set_due_date(
+                data,
+                request.form.get("due_date", ""),
+                title=(request.form.get("title") or "").strip() or None,
+                user_book_id=request.form.get("user_book_id"),
+                book_id=request.form.get("book_id"),
+            )
+        except hardcover_sync.DueDateError as exc:
+            return Response(f"{exc}\n", 400, mimetype="text/plain")
+        except LookupError as exc:
+            return Response(f"{exc}\n", 404, mimetype="text/plain")
+        save(data)
+        return Response(message + "\n", 200, mimetype="text/plain")
 
     @app.route("/settings", methods=["POST"])
     def save_settings():
@@ -267,6 +283,19 @@ def create_app(data_path: str | None = None) -> Flask:
     @app.route("/remind", methods=["POST"])
     def remind_now():
         data = load()
+        try:
+            summary = hardcover_sync.sync_hardcover_into(data)
+        except hardcover_sync.HardcoverSyncError as exc:
+            app.logger.warning("Hardcover sync skipped: %s", exc)
+            flash(f"Hardcover sync skipped: {exc}", "error")
+        else:
+            if summary is not None:
+                save(data)
+                app.logger.info("%s", summary)
+            else:
+                app.logger.info(
+                    "Hardcover sync skipped: HARDCOVER_API_TOKEN is not set."
+                )
         webhook_url = data["settings"].get("webhook_url", "")
         try:
             pacing.send_discord_reminder(webhook_url, data["books"])

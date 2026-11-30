@@ -1,0 +1,13 @@
+# 9:00 PM America/Chicago, every day. The clock is pinned here so the
+# Pi's system timezone does not move the reminder.
+
+[Unit]
+Description=BookPacer reminder at 9:00 PM America/Chicago
+
+[Timer]
+OnCalendar=*-*-* 21:00:00 America/Chicago
+Persistent=true
+Unit=bookpacer-remind.service
+
+[Install]
+WantedBy=timers.target

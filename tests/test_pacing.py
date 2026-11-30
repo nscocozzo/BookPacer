@@ -51,6 +51,20 @@ class PacingMathTests(unittest.TestCase):
         status = pacing.reading_status(75, 300, TODAY + timedelta(days=5), TODAY)
         self.assertEqual(status["percent_complete"], 25.0)
 
+    def test_reading_status_without_due_date_is_not_overdue(self):
+        status = pacing.reading_status(184, 294, None, TODAY)
+        self.assertFalse(status["has_due_date"])
+        self.assertFalse(status["is_overdue"])
+        self.assertFalse(status["is_finished"])
+        self.assertIsNone(status["pages_per_day"])
+        self.assertIsNone(status["days_left"])
+        self.assertEqual(status["pages_left"], 110)
+
+    def test_missing_page_count_is_not_finished(self):
+        status = pacing.reading_status(0, 0, TODAY, TODAY)
+        self.assertFalse(status["is_finished"])
+        self.assertTrue(status["has_due_date"])
+
     def test_progress_to_page(self):
         self.assertEqual(pacing.progress_to_page(45, 304), 137)
         self.assertEqual(pacing.progress_to_page(100, 304), 304)
@@ -225,6 +239,22 @@ class DiscordTests(unittest.TestCase):
         book = {**self.BOOK, "due_date": "2026-09-01"}
         payload = pacing.build_webhook_payload([book], TODAY)
         self.assertIn("due 6 day(s) ago", payload["embeds"][0]["description"])
+
+    def test_payload_without_due_date_reports_progress(self):
+        book = {
+            **self.BOOK,
+            "due_date": None,
+            "current_page": 184,
+            "total_pages": 294,
+        }
+        payload = pacing.build_webhook_payload([book], TODAY)
+        embed = payload["embeds"][0]
+        self.assertIn("No due date", embed["description"])
+        self.assertIn("110 pages", embed["description"])
+        self.assertNotIn("overdue", embed["description"].lower())
+        self.assertNotIn("day(s) ago", embed["description"])
+        self.assertEqual(embed["fields"][1]["value"], "No due date")
+        self.assertIn("184 / 294", embed["fields"][0]["value"])
 
     def test_payload_no_books(self):
         payload = pacing.build_webhook_payload([], TODAY)

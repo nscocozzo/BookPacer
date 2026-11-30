@@ -55,24 +55,57 @@ def pages_per_day(
 def reading_status(
     current_page: int,
     total_pages: int,
-    due_date: date,
+    due_date: Optional[date],
     today: Optional[date] = None,
 ) -> Dict[str, Any]:
-    """Full pacing snapshot for one book."""
+    """Full pacing snapshot for one book.
+
+    ``due_date`` may be missing. Hardcover does not store library due
+    dates, so a synced book still reports progress and is never marked
+    overdue until a due date is set.
+    """
     pages_left = max(0, total_pages - current_page)
+    # A missing page count is not a finished book. ``pages_left == 0``
+    # would say otherwise when both numbers are 0.
+    finished = total_pages > 0 and current_page >= total_pages
+    percent = (
+        round(100 * current_page / total_pages, 1) if total_pages > 0 else 0.0
+    )
+    if due_date is None:
+        return {
+            "pages_left": pages_left,
+            "days_left": None,
+            "pages_per_day": None,
+            "percent_complete": percent,
+            "is_overdue": False,
+            "is_finished": finished,
+            "has_due_date": False,
+        }
     days_left = days_until(due_date, today)
     pace = pages_per_day(current_page, total_pages, due_date, today)
-    finished = pages_left == 0
     return {
         "pages_left": pages_left,
         "days_left": days_left,
         "pages_per_day": pace,
-        "percent_complete": round(100 * current_page / total_pages, 1)
-        if total_pages > 0
-        else 0.0,
-        "is_overdue": days_left < 0 and not finished,
+        "percent_complete": percent,
+        "is_overdue": days_left < 0 and not finished and total_pages > 0,
         "is_finished": finished,
+        "has_due_date": True,
     }
+
+
+def status_for_book(
+    book: Dict[str, Any], today: Optional[date] = None
+) -> Dict[str, Any]:
+    """Pacing snapshot for a stored book, with or without a due date."""
+    raw = str(book.get("due_date") or "").strip()
+    due = parse_date(raw) if raw else None
+    return reading_status(
+        int(book.get("current_page") or 0),
+        int(book.get("total_pages") or 0),
+        due,
+        today,
+    )
 
 
 def progress_to_page(progress: float, total_pages: int) -> int:
@@ -277,11 +310,27 @@ def import_fable_text(
 
 def build_embed(book: Dict[str, Any], today: Optional[date] = None) -> Dict[str, Any]:
     """Build a Discord embed for a single book."""
-    due = parse_date(book["due_date"])
-    status = reading_status(book["current_page"], book["total_pages"], due, today)
+    status = status_for_book(book, today)
+    total_pages = int(book.get("total_pages") or 0)
+    current_page = int(book.get("current_page") or 0)
     if status["is_finished"]:
         description = "✅ Finished! Nice work."
         color = 0x57F287  # green
+    elif not status["has_due_date"]:
+        if total_pages > 0:
+            description = (
+                f"No due date set — **{status['pages_left']} pages** left "
+                f"({current_page} / {total_pages})."
+            )
+        else:
+            description = (
+                f"No due date set. On page {current_page} "
+                "(no page count yet)."
+            )
+        color = 0x99AAB5  # grey — progress without a deadline
+    elif total_pages <= 0:
+        description = f"On page {current_page}. No page count yet."
+        color = 0x99AAB5
     elif status["is_overdue"]:
         description = (
             f"⚠️ This book was due {abs(status['days_left'])} day(s) ago — "
@@ -289,14 +338,17 @@ def build_embed(book: Dict[str, Any], today: Optional[date] = None) -> Dict[str,
         )
         color = 0xED4245  # red
     else:
-        target_page = min(
-            book["total_pages"], book["current_page"] + status["pages_per_day"]
-        )
+        target_page = min(total_pages, current_page + status["pages_per_day"])
         description = (
             f"Read **{status['pages_per_day']} pages** tonight "
             f"(up to page {target_page}) to stay on pace."
         )
         color = 0x5865F2  # Discord blurple
+
+    if status["has_due_date"]:
+        due_value = f"{book['due_date']} ({status['days_left']} day(s) left)"
+    else:
+        due_value = "No due date"
 
     author = book.get("author")
     return {
@@ -307,14 +359,14 @@ def build_embed(book: Dict[str, Any], today: Optional[date] = None) -> Dict[str,
             {
                 "name": "Progress",
                 "value": (
-                    f"{book['current_page']} / {book['total_pages']} pages "
+                    f"{current_page} / {total_pages} pages "
                     f"({status['percent_complete']}%)"
                 ),
                 "inline": True,
             },
             {
                 "name": "Due",
-                "value": f"{book['due_date']} ({status['days_left']} day(s) left)",
+                "value": due_value,
                 "inline": True,
             },
         ],
